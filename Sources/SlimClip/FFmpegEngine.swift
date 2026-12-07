@@ -39,15 +39,31 @@ final class FFmpegEngine: @unchecked Sendable {
         tempOutputURL: URL,
         info: MediaInfo,
         settings: CompressionSettings,
-        rotation: VideoRotation = .none
+        edit: VideoEdit = VideoEdit()
     ) -> [String] {
         var args: [String] = [
             "-y",
             "-hide_banner",
             "-loglevel", "error",
             "-progress", "pipe:1",
-            "-nostats",
-            "-i", inputURL.path,
+            "-nostats"
+        ]
+
+        // Frame-accurate trim when re-encoding: -ss before -i for fast seek, -t after -i for exact duration
+        let isTrimmed = edit.isTrimmed(duration: info.duration)
+        let trimRange = edit.effectiveTrimRange(duration: info.duration)
+        if isTrimmed && trimRange.start > 0.05 {
+            args += ["-ss", String(format: "%.3f", trimRange.start)]
+        }
+
+        args += ["-i", inputURL.path]
+
+        if isTrimmed {
+            let trimmedDur = max(0.1, trimRange.end - trimRange.start)
+            args += ["-t", String(format: "%.3f", trimmedDur)]
+        }
+
+        args += [
             "-map_metadata", "0",
             "-map", "0:v:0"
         ]
@@ -59,15 +75,28 @@ final class FFmpegEngine: @unchecked Sendable {
             args += ["-an"]
         }
 
-        // Video filter chain: rotation first (post auto-rotation), then resolution scaling (never upscales)
+        // Video filter chain: rotation -> spatial crop -> resolution scale (never upscales)
         var videoFilters: [String] = []
-        if let rotFilter = rotation.ffmpegFilter {
+        if let rotFilter = edit.rotation.ffmpegFilter {
             videoFilters.append(rotFilter)
         }
 
-        let preScaleW = rotation.swapsDimensions ? info.displayHeight : info.displayWidth
-        let preScaleH = rotation.swapsDimensions ? info.displayWidth : info.displayHeight
-        let dims = settings.effectiveDimensions(for: info, rotation: rotation)
+        let rotW = edit.rotation.swapsDimensions ? info.displayHeight : info.displayWidth
+        let rotH = edit.rotation.swapsDimensions ? info.displayWidth : info.displayHeight
+
+        let preScaleW: Int
+        let preScaleH: Int
+        if edit.isCropped {
+            let px = edit.cropRect.pixelRect(frameWidth: rotW, frameHeight: rotH)
+            videoFilters.append("crop=\(px.width):\(px.height):\(px.x):\(px.y)")
+            preScaleW = px.width
+            preScaleH = px.height
+        } else {
+            preScaleW = rotW
+            preScaleH = rotH
+        }
+
+        let dims = settings.effectiveDimensions(for: info, edit: edit)
         let needsScale = dims.width != preScaleW || dims.height != preScaleH
         if needsScale, let maxLong = settings.targetResolution.maxLongEdge {
             let scaleExpr = "scale='if(gte(iw,ih),min(iw,\(maxLong)),-2)':'if(gte(iw,ih),-2,min(ih,\(maxLong)))'"
@@ -83,7 +112,7 @@ final class FFmpegEngine: @unchecked Sendable {
             args += ["-r", "30"]
         }
 
-        let targetMbps = settings.targetVideoBitrateMbps(for: info)
+        let targetMbps = settings.targetVideoBitrateMbps(for: info, edit: edit)
         let targetKbps = max(500, Int((targetMbps * 1000.0).rounded()))
 
         if settings.preset.usesHEVC {
@@ -162,7 +191,7 @@ final class FFmpegEngine: @unchecked Sendable {
         outputURL: URL,
         info: MediaInfo,
         settings: CompressionSettings,
-        rotation: VideoRotation = .none,
+        edit: VideoEdit = VideoEdit(),
         onProgress: @escaping @Sendable (CompressionProgress) -> Void
     ) async throws -> CompressionResult {
         guard let ffmpeg = BinaryLocator.ffmpegPath else {
@@ -181,8 +210,9 @@ final class FFmpegEngine: @unchecked Sendable {
             tempOutputURL: tempURL,
             info: info,
             settings: settings,
-            rotation: rotation
+            edit: edit
         )
+        let expectedDuration = edit.effectiveDuration(sourceDuration: info.duration)
 
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -224,7 +254,7 @@ final class FFmpegEngine: @unchecked Sendable {
                 var currentOutTimeSec: Double = 0
                 var currentSpeedText: String = ""
                 var currentSpeedValue: Double = 0
-                let totalDuration = max(0.1, info.duration)
+                let totalDuration = max(0.1, expectedDuration)
 
                 while true {
                     let chunk = handle.availableData

@@ -40,7 +40,7 @@ final class AppState: ObservableObject {
                 return sum + out
             }
             if let info = item.info {
-                return sum + settings.estimatedOutputBytes(for: info)
+                return sum + settings.estimatedOutputBytes(for: info, edit: item.edit)
             }
             return sum
         }
@@ -139,6 +139,18 @@ final class AppState: ObservableObject {
         }
     }
 
+    func updateItemEdit(id: UUID, edit: VideoEdit) {
+        guard !isRunning, let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].edit = edit
+        if items[idx].status == .completed {
+            items[idx].status = .ready
+            items[idx].progress = 0
+            items[idx].outputURL = nil
+            items[idx].outputSize = nil
+            items[idx].elapsedSeconds = nil
+        }
+    }
+
     func setDefaultRotation(_ rotation: VideoRotation) {
         settings.defaultRotation = rotation
         guard !isRunning else { return }
@@ -214,8 +226,12 @@ final class AppState: ObservableObject {
                       let info = self.items[idx].info else { continue }
 
                 let inputURL = self.items[idx].sourceURL
-                let itemRotation = self.items[idx].rotation
-                let outputURL = snapshotSettings.makeOutputURL(for: inputURL, rotation: itemRotation)
+                let itemEdit = self.items[idx].edit
+                let outputURL = snapshotSettings.makeOutputURL(
+                    for: inputURL,
+                    edit: itemEdit,
+                    sourceDuration: info.duration
+                )
 
                 self.items[idx].status = .compressing
                 self.items[idx].progress = 0
@@ -230,7 +246,7 @@ final class AppState: ObservableObject {
                         outputURL: outputURL,
                         info: info,
                         settings: snapshotSettings,
-                        rotation: itemRotation
+                        edit: itemEdit
                     ) { prog in
                         Task { @MainActor [weak self] in
                             guard let self,
@@ -250,7 +266,7 @@ final class AppState: ObservableObject {
                         self.items[doneIdx].etaSeconds = nil
                     }
 
-                    let outDims = snapshotSettings.effectiveDimensions(for: info, rotation: itemRotation)
+                    let outDims = snapshotSettings.effectiveDimensions(for: info, edit: itemEdit)
                     let outTier = ResolutionTier.classify(width: outDims.width, height: outDims.height)
                     let record = HistoryRecord(
                         id: UUID(),
@@ -259,12 +275,14 @@ final class AppState: ObservableObject {
                         outputPath: result.outputURL.path,
                         originalSize: info.fileSize,
                         outputSize: result.outputSize,
-                        duration: info.duration,
+                        duration: itemEdit.effectiveDuration(sourceDuration: info.duration),
                         elapsedSeconds: result.elapsedSeconds,
                         sourceResolution: info.resolutionTier.rawValue,
                         outputResolution: outTier.rawValue,
                         presetTitle: snapshotSettings.preset.title,
-                        rotation: itemRotation
+                        rotation: itemEdit.rotation,
+                        wasTrimmed: itemEdit.isTrimmed(duration: info.duration),
+                        wasCropped: itemEdit.isCropped
                     )
                     self.history.insert(record, at: 0)
                     HistoryStore.save(self.history)

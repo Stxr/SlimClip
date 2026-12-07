@@ -5,6 +5,11 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @ObservedObject var state: AppState
     @State private var isDropTargeted = false
+    @State private var editingTarget: EditingTarget?
+
+    private struct EditingTarget: Identifiable {
+        let id: UUID
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -27,6 +32,18 @@ struct ContentView: View {
                     .background(Color.accentColor.opacity(0.06).clipShape(RoundedRectangle(cornerRadius: 12)))
                     .padding(10)
                     .allowsHitTesting(false)
+            }
+        }
+        .sheet(item: $editingTarget) { target in
+            if let item = state.items.first(where: { $0.id == target.id }),
+               let info = item.info {
+                VideoEditorSheet(
+                    item: item,
+                    info: info,
+                    settings: state.settings
+                ) { updatedEdit in
+                    state.updateItemEdit(id: target.id, edit: updatedEdit)
+                }
             }
         }
     }
@@ -133,6 +150,11 @@ struct ContentView: View {
                         item: item,
                         settings: state.settings,
                         isBatchRunning: state.isRunning,
+                        onOpenEditor: {
+                            if item.info != nil && !state.isRunning {
+                                editingTarget = EditingTarget(id: item.id)
+                            }
+                        },
                         onRotate: { state.rotateItemClockwise(id: item.id) },
                         onRemove: { state.removeItem(id: item.id) },
                         onReveal: { url in state.revealInFinder(url) },
@@ -598,6 +620,7 @@ private struct VideoRowView: View {
     let item: VideoTaskItem
     let settings: CompressionSettings
     let isBatchRunning: Bool
+    let onOpenEditor: () -> Void
     let onRotate: () -> Void
     let onRemove: () -> Void
     let onReveal: (URL) -> Void
@@ -669,57 +692,62 @@ private struct VideoRowView: View {
     }
 
     private var thumbnailView: some View {
-        ZStack {
-            Color.black.opacity(0.85)
+        Button(action: onOpenEditor) {
+            ZStack {
+                Color.black.opacity(0.85)
 
-            if let img = item.thumbnail {
-                Image(nsImage: img)
-                    .resizable()
-                    .scaledToFit()
-                    .rotationEffect(.degrees(Double(item.rotation.rawValue)))
-                    .animation(.easeInOut(duration: 0.18), value: item.rotation)
-                    .frame(
-                        width: item.rotation.swapsDimensions ? 56 : 84,
-                        height: item.rotation.swapsDimensions ? 84 : 56
-                    )
-            } else {
-                Image(systemName: "film")
-                    .foregroundStyle(.secondary)
+                if let img = item.thumbnail {
+                    Image(nsImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .rotationEffect(.degrees(Double(item.rotation.rawValue)))
+                        .animation(.easeInOut(duration: 0.18), value: item.rotation)
+                        .frame(
+                            width: item.rotation.swapsDimensions ? 56 : 84,
+                            height: item.rotation.swapsDimensions ? 84 : 56
+                        )
+                } else {
+                    Image(systemName: "film")
+                        .foregroundStyle(.secondary)
+                }
             }
-        }
-        .frame(width: 84, height: 56)
-        .overlay(alignment: .bottomLeading) {
-            if let info = item.info {
-                Text(info.resolutionTier.rawValue)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 4))
-                    .padding(4)
+            .frame(width: 84, height: 56)
+            .overlay(alignment: .bottomLeading) {
+                if let info = item.info {
+                    Text(info.resolutionTier.rawValue)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 4))
+                        .padding(4)
+                }
             }
-        }
-        .overlay(alignment: .topTrailing) {
-            if item.rotation != .none {
-                Text(item.rotation.shortBadge)
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 1.5)
-                    .background(Color.accentColor.opacity(0.92), in: RoundedRectangle(cornerRadius: 4))
-                    .padding(4)
+            .overlay(alignment: .topTrailing) {
+                if item.rotation != .none {
+                    Text(item.rotation.shortBadge)
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.accentColor.opacity(0.92), in: RoundedRectangle(cornerRadius: 4))
+                        .padding(4)
+                }
             }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
         }
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .buttonStyle(.plain)
+        .disabled(item.info == nil || isBatchRunning)
+        .help("点击预览、时间裁剪或裁切画面")
     }
 
     @ViewBuilder
     private func statusDetailView(info: MediaInfo) -> some View {
         switch item.status {
         case .ready, .cancelled:
-            let est = settings.estimatedOutputBytes(for: info)
+            let est = settings.estimatedOutputBytes(for: info, edit: item.edit)
             let pct = info.fileSize > 0 ? max(0, (1.0 - Double(est) / Double(info.fileSize)) * 100.0) : 0
-            let effDims = settings.effectiveDimensions(for: info, rotation: item.rotation)
+            let effDims = settings.effectiveDimensions(for: info, edit: item.edit)
             let effTier = ResolutionTier.classify(width: effDims.width, height: effDims.height)
 
             HStack(spacing: 6) {
@@ -742,6 +770,25 @@ private struct VideoRowView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.purple.opacity(0.12), in: Capsule())
+                }
+
+                if item.edit.isTrimmed(duration: info.duration) {
+                    let r = item.edit.effectiveTrimRange(duration: info.duration)
+                    Text("✂ \(Formatters.timecode(r.start))–\(Formatters.timecode(r.end))")
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.13), in: Capsule())
+                }
+
+                if item.edit.isCropped {
+                    Text("已裁切")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.indigo)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.indigo.opacity(0.12), in: Capsule())
                 }
 
                 if item.status == .cancelled {
@@ -814,7 +861,21 @@ private struct VideoRowView: View {
     @ViewBuilder
     private var trailingActions: some View {
         HStack(spacing: 7) {
-            if item.status != .compressing && !isBatchRunning {
+            if item.status != .compressing && !isBatchRunning, let info = item.info {
+                let hasTrimOrCrop = item.edit.isTrimmed(duration: info.duration) || item.edit.isCropped
+                Button(action: onOpenEditor) {
+                    Image(systemName: "scissors")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(hasTrimOrCrop ? Color.accentColor : Color.secondary)
+                        .padding(5)
+                        .background(
+                            (hasTrimOrCrop ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.1)),
+                            in: Circle()
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("预览与裁剪（时间段 / 画面比例）")
+
                 Button {
                     onRotate()
                 } label: {
@@ -922,6 +983,14 @@ private struct HistoryRowView: View {
 
                     if record.rotation != .none {
                         tagChip(record.rotation.shortBadge, color: .blue)
+                    }
+
+                    if record.wasTrimmed == true {
+                        tagChip("已剪辑", color: .orange)
+                    }
+
+                    if record.wasCropped == true {
+                        tagChip("已裁切", color: .indigo)
                     }
 
                     Text("用时 \(Formatters.duration(record.elapsedSeconds))")

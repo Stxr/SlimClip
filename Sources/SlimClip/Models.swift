@@ -198,6 +198,124 @@ enum VideoRotation: Int, CaseIterable, Identifiable, Codable {
     }
 }
 
+/// Normalized crop rectangle in [0, 1] relative to the post-rotation video frame.
+struct CropRect: Equatable, Codable {
+    var x: Double = 0
+    var y: Double = 0
+    var width: Double = 1
+    var height: Double = 1
+
+    static let full = CropRect(x: 0, y: 0, width: 1, height: 1)
+
+    var isFullFrame: Bool {
+        x <= 0.002 && y <= 0.002 && width >= 0.996 && height >= 0.996
+    }
+
+    func clamped(minSize: Double = 0.08) -> CropRect {
+        let w = min(1.0, max(minSize, width))
+        let h = min(1.0, max(minSize, height))
+        let cx = min(1.0 - w, max(0.0, x))
+        let cy = min(1.0 - h, max(0.0, y))
+        return CropRect(x: cx, y: cy, width: w, height: h)
+    }
+
+    func pixelRect(frameWidth: Int, frameHeight: Int) -> (x: Int, y: Int, width: Int, height: Int) {
+        let fw = max(2, frameWidth)
+        let fh = max(2, frameHeight)
+        let px = max(0, min(fw - 16, Int((x * Double(fw)).rounded()) & ~1))
+        let py = max(0, min(fh - 16, Int((y * Double(fh)).rounded()) & ~1))
+        var pw = max(16, Int((width * Double(fw)).rounded()) & ~1)
+        var ph = max(16, Int((height * Double(fh)).rounded()) & ~1)
+        if px + pw > fw { pw = max(16, (fw - px) & ~1) }
+        if py + ph > fh { ph = max(16, (fh - py) & ~1) }
+        return (px, py, pw, ph)
+    }
+}
+
+enum CropAspectPreset: String, CaseIterable, Identifiable {
+    case original
+    case ratio16x9
+    case ratio9x16
+    case ratio4x3
+    case ratio1x1
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .original: return "原画面"
+        case .ratio16x9: return "16:9"
+        case .ratio9x16: return "9:16"
+        case .ratio4x3: return "4:3"
+        case .ratio1x1: return "1:1"
+        }
+    }
+
+    /// Target width/height aspect ratio, or nil for full frame.
+    var ratio: Double? {
+        switch self {
+        case .original: return nil
+        case .ratio16x9: return 16.0 / 9.0
+        case .ratio9x16: return 9.0 / 16.0
+        case .ratio4x3: return 4.0 / 3.0
+        case .ratio1x1: return 1.0
+        }
+    }
+
+    func centeredCropRect(frameWidth: Int, frameHeight: Int) -> CropRect {
+        guard let targetRatio = ratio, frameWidth > 0, frameHeight > 0 else {
+            return .full
+        }
+        let frameRatio = Double(frameWidth) / Double(frameHeight)
+        if abs(frameRatio - targetRatio) < 0.01 {
+            return .full
+        }
+        if frameRatio > targetRatio {
+            // Frame is wider than target: crop width
+            let normW = targetRatio / frameRatio
+            return CropRect(x: (1.0 - normW) / 2.0, y: 0, width: normW, height: 1.0).clamped()
+        } else {
+            // Frame is taller than target: crop height
+            let normH = frameRatio / targetRatio
+            return CropRect(x: 0, y: (1.0 - normH) / 2.0, width: 1.0, height: normH).clamped()
+        }
+    }
+}
+
+struct VideoEdit: Equatable, Codable {
+    var rotation: VideoRotation = .none
+    var trimStart: Double = 0
+    var trimEnd: Double? = nil
+    var cropRect: CropRect = .full
+
+    func effectiveTrimRange(duration: Double) -> (start: Double, end: Double) {
+        let safeDur = max(0, duration)
+        let s = max(0, min(safeDur, trimStart))
+        let rawEnd = trimEnd ?? safeDur
+        let e = max(s, min(safeDur, rawEnd))
+        return (s, e)
+    }
+
+    func isTrimmed(duration: Double) -> Bool {
+        guard duration > 0 else { return false }
+        let range = effectiveTrimRange(duration: duration)
+        return range.start > 0.05 || (duration - range.end) > 0.05
+    }
+
+    func effectiveDuration(sourceDuration: Double) -> Double {
+        let range = effectiveTrimRange(duration: sourceDuration)
+        return max(0.1, range.end - range.start)
+    }
+
+    var isCropped: Bool {
+        !cropRect.isFullFrame
+    }
+
+    func hasAnyEdit(duration: Double) -> Bool {
+        rotation != .none || isTrimmed(duration: duration) || isCropped
+    }
+}
+
 enum ResolutionTier: String {
     case uhd4K = "4K"
     case qhd2K = "2K"
@@ -225,9 +343,14 @@ struct CompressionSettings: Equatable {
     var preserve10Bit: Bool = true
     var customOutputDirectory: URL? = nil
 
-    func effectiveDimensions(for info: MediaInfo, rotation: VideoRotation = .none) -> (width: Int, height: Int) {
-        let w = rotation.swapsDimensions ? info.displayHeight : info.displayWidth
-        let h = rotation.swapsDimensions ? info.displayWidth : info.displayHeight
+    func effectiveDimensions(for info: MediaInfo, edit: VideoEdit = VideoEdit()) -> (width: Int, height: Int) {
+        let rotW = edit.rotation.swapsDimensions ? info.displayHeight : info.displayWidth
+        let rotH = edit.rotation.swapsDimensions ? info.displayWidth : info.displayHeight
+        let cropped = edit.isCropped
+            ? edit.cropRect.pixelRect(frameWidth: rotW, frameHeight: rotH)
+            : (x: 0, y: 0, width: rotW, height: rotH)
+        let w = cropped.width
+        let h = cropped.height
         guard let maxLong = targetResolution.maxLongEdge else { return (w, h) }
         let currentLong = max(w, h)
         guard currentLong > maxLong else { return (w, h) }
@@ -247,8 +370,8 @@ struct CompressionSettings: Equatable {
     }
 
     /// Computes target video bitrate in Mbps (or maxrate for H.264 CRF mode).
-    func targetVideoBitrateMbps(for info: MediaInfo) -> Double {
-        let dims = effectiveDimensions(for: info)
+    func targetVideoBitrateMbps(for info: MediaInfo, edit: VideoEdit = VideoEdit()) -> Double {
+        let dims = effectiveDimensions(for: info, edit: edit)
         let tier = ResolutionTier.classify(width: dims.width, height: dims.height)
         let fps = effectiveFrameRate(for: info)
         let isHighFPS = fps >= 45.0
@@ -281,27 +404,34 @@ struct CompressionSettings: Equatable {
         return min(baseMbps, max(1.0, sourceVideoMbps * 0.85))
     }
 
-    func estimatedOutputBytes(for info: MediaInfo) -> Int64 {
+    func estimatedOutputBytes(for info: MediaInfo, edit: VideoEdit = VideoEdit()) -> Int64 {
         guard info.duration > 0 else { return info.fileSize }
-        let videoMbps = targetVideoBitrateMbps(for: info)
+        let outDuration = edit.effectiveDuration(sourceDuration: info.duration)
+        let videoMbps = targetVideoBitrateMbps(for: info, edit: edit)
         // H.264 CRF mode averages ~85% of maxrate on typical footage
         let avgVideoBps = (preset == .webCompatible ? videoMbps * 0.88 : videoMbps) * 1_000_000.0
         let audioBps = (info.hasAudio && audioOption != .mute)
             ? Double(audioOption.bitrateKbps) * 1000.0
             : 0.0
-        let totalBytes = ((avgVideoBps + audioBps) / 8.0) * info.duration * 1.01
+        let totalBytes = ((avgVideoBps + audioBps) / 8.0) * outDuration * 1.01
         return min(Int64(totalBytes), info.fileSize)
     }
 
-    func makeOutputURL(for sourceURL: URL, rotation: VideoRotation = .none) -> URL {
+    func makeOutputURL(for sourceURL: URL, edit: VideoEdit = VideoEdit(), sourceDuration: Double = 0) -> URL {
         let directory = customOutputDirectory ?? sourceURL.deletingLastPathComponent()
         let baseName = sourceURL.deletingPathExtension().lastPathComponent
         var parts = [baseName]
         if let resSuffix = targetResolution.fileSuffix {
             parts.append(resSuffix)
         }
-        if let rotSuffix = rotation.fileSuffix {
+        if let rotSuffix = edit.rotation.fileSuffix {
             parts.append(rotSuffix)
+        }
+        if edit.isTrimmed(duration: sourceDuration) {
+            parts.append("trim")
+        }
+        if edit.isCropped {
+            parts.append("crop")
         }
         parts.append(preset.fileSuffix)
         let candidateBase = parts.joined(separator: "_")
@@ -415,7 +545,7 @@ struct VideoTaskItem: Identifiable {
     let sourceURL: URL
     var info: MediaInfo?
     var thumbnail: NSImage?
-    var rotation: VideoRotation = .none
+    var edit = VideoEdit()
     var status: TaskStatus = .probing
     var progress: Double = 0
     var speedText: String = ""
@@ -423,6 +553,11 @@ struct VideoTaskItem: Identifiable {
     var outputURL: URL?
     var outputSize: Int64?
     var elapsedSeconds: Double?
+
+    var rotation: VideoRotation {
+        get { edit.rotation }
+        set { edit.rotation = newValue }
+    }
 
     var fileName: String {
         sourceURL.lastPathComponent
@@ -447,6 +582,8 @@ struct HistoryRecord: Identifiable, Codable, Equatable {
     let outputResolution: String
     let presetTitle: String
     let rotation: VideoRotation
+    let wasTrimmed: Bool?
+    let wasCropped: Bool?
 
     var sourceFileName: String {
         URL(fileURLWithPath: sourcePath).lastPathComponent
@@ -491,5 +628,22 @@ enum Formatters {
         let m = s / 60
         let rem = s % 60
         return "\(m)分\(rem)秒"
+    }
+
+    static func timecode(_ seconds: Double, showTenths: Bool = false) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "00:00" }
+        let total = Int(seconds)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        let tenths = Int(((seconds - floor(seconds)) * 10.0).rounded(.down)) % 10
+        if h > 0 {
+            return showTenths
+                ? String(format: "%d:%02d:%02d.%d", h, m, s, tenths)
+                : String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return showTenths
+            ? String(format: "%02d:%02d.%d", m, s, tenths)
+            : String(format: "%02d:%02d", m, s)
     }
 }
